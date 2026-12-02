@@ -79,16 +79,26 @@ Mechanics:
     failed fetch never advances that feed's state (so a missed patch
     still posts on the next good run).
   - Health: every feed records its last good check in
-    /data/updates-health.json. A feed with no good check for 24h gets
-    ONE alert in the audit channel, and !updates marks its label stale
-    ("no good check since ...") instead of showing it as healthy.
+    /data/updates-health.json. A check is only "good" once its posts
+    were DELIVERED (2026-12-02): a fetch that works but cannot post
+    (Discord Forbidden, deleted channel) counts as failing too. A feed
+    with no good check for 24h gets ONE alert in the audit channel,
+    and !updates marks its label stale ("no good check since ...")
+    instead of showing it as healthy.
   - Free-game feeds track a SET of seen ids (Epic/Steam return
     unordered sets - one "newest" id both missed drops and reposted
     them). Only items actually posted join the set.
+  - Every other feed also keeps a short list of ids it has seen
+    ("<key>:ids", 2026-12-02), so an item that already posted can never
+    post again - even when a stale CDN edge serves it after a newer
+    one (BLEACH posted 1.1.1, then 1.1.0, on Dec 1). Feeds flagged
+    "versioned" (the iTunes apps, iOS, NVIDIA) also refuse anything
+    whose version is older than or equal to the stored one, so state
+    can only move forward.
   - At most 3 posts per feed per run, oldest first, and overflow is
-    never dropped - it posts on the next poll. State advances only to
-    the newest item actually posted, so a mid-batch failure reposts
-    just the failed item.
+    never dropped - it posts on the next poll. State is saved after
+    EACH successful post (2026-12-02), so a mid-batch failure or crash
+    reposts nothing that already went out.
   - If a post target was deleted, the cached channel is cleared so
     the next poll re-resolves (or recreates) it.
   - !updates lists the last known item per feed.
@@ -181,6 +191,27 @@ DATE_RE = re.compile(r"(?:" + "|".join(MONTHS) + r") \d{1,2}, 20\d\d")
 
 def _item(item_id: str, label: str, url: str, extra: str = "") -> dict:
     return {"id": str(item_id), "label": label, "url": url, "extra": extra}
+
+
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _version_of(label: str):
+    """First dotted number in a label as a comparable tuple, trailing
+    zeros dropped so 1.1 == 1.1.0. "Version 1.1.0" -> (1, 1),
+    "iOS 27.2.1 (24B156)" -> (27, 2, 1). None when there is none."""
+    m = _VERSION_RE.search(label or "")
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(0).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _not_newer(version, floor) -> bool:
+    """True when both versions are known and version <= floor."""
+    return version is not None and floor is not None and version <= floor
 
 
 _GTA_HEADER_RE = re.compile(
@@ -315,7 +346,8 @@ class Updates(commands.Cog):
                 # file lie about what is tracked. A feed's ":seen" set
                 # (free-game feeds) is a real key and survives.
                 known = {f["key"] for f in FEEDS}
-                known |= {k + ":seen" for k in known}
+                known |= {k + suffix for k in known
+                          for suffix in (":seen", ":ids")}
                 orphans = [k for k in data if k not in known]
                 if orphans:
                     for k in orphans:
@@ -574,6 +606,9 @@ class Updates(commands.Cog):
         # last item this feed accepted (so the line can only ever move
         # forward, never back down to a legacy branch), and return
         # just that line's newest release.
+        # This floor only knows the MAJOR. Minor regressions inside the
+        # current major (27.2.1 -> 27.2) are stopped by the version
+        # guard in _run_single_feed (feed is "versioned", 2026-12-02).
         majors = [major for major, _ in items]
         stored = self.state.get("ios", {}).get("label", "")
         sm = re.match(r"iOS (\d+)", stored)
@@ -781,16 +816,20 @@ class Updates(commands.Cog):
         entry["last_ok"] = datetime.now(timezone.utc).isoformat()
         entry["last_fail"] = None
         entry["first_fail"] = None
+        entry.pop("fail_reason", None)
         if entry["alerted"]:
             entry["alerted"] = False
             log.info("feed %s recovered - alert flag cleared", key)
         self._save_health()
 
-    async def _record_fail(self, feed: dict) -> None:
+    async def _record_fail(self, feed: dict, reason: str = "fetch") -> None:
+        """reason: "fetch" (source down / changed) or "post" (fetched
+        fine, but Discord refused the post)."""
         key = feed["key"]
         entry = self._health_entry(key)
         now = datetime.now(timezone.utc)
         entry["last_fail"] = now.isoformat()
+        entry["fail_reason"] = reason
         if entry.get("first_fail") is None:
             # Start of this failure streak - the alert clock measures
             # ~24h of CONTINUOUS failure, so a feed that never had a
@@ -809,12 +848,17 @@ class Updates(commands.Cog):
         self._save_health()
         last_ok = self._parse_iso(entry.get("last_ok"))
         since = last_ok.strftime("%b %d, %Y") if last_ok else "never"
+        if reason == "post":
+            cause = ("Its source is fine but posting to Discord keeps "
+                     "failing - check the bot's channel permissions")
+        else:
+            cause = "Its source may be down or changed"
         try:
-            from bot import audit
+            from core import audit  # never from bot (see core.py)
             await audit(None,
                         f"⚠️ **Tracker feed {feed['name']} has had no good "
                         f"check in ~{FEED_ALERT_AFTER_HOURS}h** (last good: "
-                        f"{since}). Its source may be down or changed - "
+                        f"{since}). {cause} - "
                         f"!updates still shows the last known label.")
         except Exception:
             log.exception("feed health alert failed for %s", key)
@@ -883,34 +927,93 @@ class Updates(commands.Cog):
                 return found
         return channel
 
+    @staticmethod
+    def _keep_ids(first, window_ids, old) -> list:
+        """Seen-id list, capped: newest posts first, then ids still in
+        the source window, then the rest of the old list."""
+        out = []
+        for i in [*first, *(w for w in window_ids if w in old), *old]:
+            if i not in out:
+                out.append(i)
+        return out[:MAX_SEEN_IDS]
+
     async def _run_set_feed(self, feed: dict, items, channel) -> None:
         """Free-game feeds: the source returns an unordered set, so one
         stored 'newest' id can both miss a drop and repost one. Track
         the whole set of seen ids instead; only items actually posted
         join the set, so a backlog is never dropped, just deferred."""
         key = feed["key"]
-        seen_ids = set(self.state.get(key + ":seen") or [])
-        fresh = [it for it in items if it["id"] not in seen_ids]
+        old = list(self.state.get(key + ":seen") or [])
+        window = [it["id"] for it in items]
+        fresh = [it for it in items if it["id"] not in set(old)]
         if not fresh:
-            keep = [it["id"] for it in items]
-            keep += [i for i in seen_ids if i not in keep]
-            self.state[key + ":seen"] = keep[:MAX_SEEN_IDS]
+            self.state[key + ":seen"] = self._keep_ids([], window, old)
             self._save()
             return
         target = self._post_target(feed, channel)
-        posted = None
         posted_ids = []
         for it in reversed(fresh[-MAX_POSTS_PER_FEED:]):
             await self._post(feed, it, target)
-            posted = it
-            posted_ids.append(it["id"])
-        keep = posted_ids + [i for i in (it["id"] for it in items)
-                             if i in seen_ids]
-        keep += [i for i in seen_ids if i not in keep]
-        self.state[key + ":seen"] = keep[:MAX_SEEN_IDS]
-        if posted is not None:
-            self._remember(key, posted)
-        self._save()
+            # Saved after EACH post (2026-12-02): if a later post fails
+            # or the bot dies mid-batch, nothing that already went out
+            # can post again.
+            posted_ids.insert(0, it["id"])
+            self.state[key + ":seen"] = self._keep_ids(posted_ids, window, old)
+            self._remember(key, it)
+            self._save()
+
+    async def _run_single_feed(self, feed: dict, items, seen: dict,
+                               channel) -> None:
+        """Newest-first feeds: post what is newer than the stored item,
+        oldest first, never anything already seen or (for versioned
+        feeds) anything not newer than the stored version."""
+        key = feed["key"]
+        ids = self.state.get(key + ":ids")
+        if ids is None:
+            # Feed seeded before the seen-id guard (2026-12-02): the
+            # stored item and everything below it in this window are
+            # already known.
+            ids, hit = [], False
+            for it in items:
+                hit = hit or it["id"] == seen.get("id")
+                if hit:
+                    ids.append(it["id"])
+            if seen.get("id") and seen["id"] not in ids:
+                ids.insert(0, seen["id"])
+            ids = ids[:MAX_SEEN_IDS]
+            self.state[key + ":ids"] = ids
+            self._save()
+        if seen.get("id") == items[0]["id"]:
+            return
+        fresh = []
+        for it in items:
+            if it["id"] == seen.get("id"):
+                break
+            fresh.append(it)
+        else:
+            fresh = items  # stored item scrolled out of the window
+        known = set(ids)
+        floor = _version_of(seen.get("label", "")) if feed.get("versioned") \
+            else None
+        guarded = [it for it in fresh
+                   if it["id"] not in known
+                   and not _not_newer(_version_of(it.get("label", "")), floor)]
+        if len(guarded) != len(fresh):
+            log.info("feed %s: ignored %d already-seen / not-newer item(s) "
+                     "%s (stored: %s)", key, len(fresh) - len(guarded),
+                     [it.get("label") for it in fresh if it not in guarded],
+                     seen.get("label"))
+        # Oldest fresh items first, capped per run: overflow is never
+        # dropped, it just posts on the next poll.
+        target = self._post_target(feed, channel)
+        for it in reversed(guarded[-MAX_POSTS_PER_FEED:]):
+            await self._post(feed, it, target)
+            # Saved after EACH post (2026-12-02): a mid-batch failure or
+            # crash never reposts what already went out.
+            ids = [it["id"]] + [i for i in ids if i != it["id"]]
+            self.state[key + ":ids"] = ids[:MAX_SEEN_IDS]
+            self._remember(key, it)
+            self._save()
 
     async def _run_feed(self, feed: dict, channel) -> None:
         key = feed["key"]
@@ -924,7 +1027,6 @@ class Updates(commands.Cog):
             # Fetch failed; state untouched, retry next run.
             await self._record_fail(feed)
             return
-        self._record_ok(key)
         seen = self.state.get(key)
         if seen is None:
             # First successful contact seeds silently so old news never
@@ -933,42 +1035,29 @@ class Updates(commands.Cog):
             # the first real patch would be swallowed as the seed.
             newest = items[0] if items else {"id": "", "label": "(none yet)"}
             self._remember(key, newest)
-            if feed.get("set"):
-                self.state[key + ":seen"] = [it["id"] for it in items]
+            ids = [it["id"] for it in items][:MAX_SEEN_IDS]
+            self.state[key + (":seen" if feed.get("set") else ":ids")] = ids
             self._save()
             log.info("feed %s seeded at %s", key, newest["label"])
+            self._record_ok(key)
             return
-        if not items:
-            return  # fetched fine, nothing relevant right now
-        if self._refresh_details(key, items):
-            self._save()
-        if feed.get("set"):
-            await self._run_set_feed(feed, items, channel)
-            return
-        newest = items[0]
-        if seen["id"] == newest["id"]:
-            return
-        fresh = []
-        for it in items:
-            if it["id"] == seen["id"]:
-                break
-            fresh.append(it)
-        else:
-            fresh = items  # stored item scrolled out of the window
-        # Oldest fresh items first, capped per run: overflow is never
-        # dropped, it just posts on the next poll.
-        fresh = fresh[-MAX_POSTS_PER_FEED:]
-        target = self._post_target(feed, channel)
-        posted = None
-        for it in reversed(fresh):  # oldest first
-            await self._post(feed, it, target)
-            posted = it
-        if posted is not None:
-            # Advance only to the newest item actually posted, so a
-            # mid-batch failure reposts just the failed item, not the
-            # ones that already went out.
-            self._remember(key, posted)
-            self._save()
+        if items:
+            if self._refresh_details(key, items):
+                self._save()
+            try:
+                if feed.get("set"):
+                    await self._run_set_feed(feed, items, channel)
+                else:
+                    await self._run_single_feed(feed, items, seen, channel)
+            except Exception:
+                # The source was fine but delivery failed. That is a
+                # failing feed too (2026-12-02): a permanent Discord
+                # Forbidden used to leave the feed green forever.
+                log.warning("feed %s: delivery failed - counts against "
+                            "feed health", key)
+                await self._record_fail(feed, reason="post")
+                return
+        self._record_ok(key)
 
     async def _post(self, feed: dict, it: dict, channel) -> None:
         embed = discord.Embed(title=f"{feed['emoji']} {feed['name']}",
@@ -1013,7 +1102,7 @@ class Updates(commands.Cog):
                 except Exception:
                     # _run_feed handles fetch/post errors per feed; this
                     # is the last-resort guard so one feed can never
-                    # kill the loop for the other nine.
+                    # kill the loop for the other feeds.
                     log.exception("feed %s failed unexpectedly",
                                   feed["key"])
 
@@ -1062,7 +1151,7 @@ FEEDS = [
     {"key": "cod-warzone", "name": "COD: Warzone", "emoji": "🪂",
      "color": 0x4C7C9B, "fetch": "_feed_warzone"},
     {"key": "nvidia", "name": "NVIDIA GeForce Drivers", "emoji": "🟢",
-     "color": 0x76B900, "fetch": "_feed_nvidia"},
+     "color": 0x76B900, "fetch": "_feed_nvidia", "versioned": True},
     {"key": "gta6", "name": "GTA VI (PS5)", "emoji": "🌴",
      "color": 0xF2A03D, "fetch": "_feed_gta6"},
     {"key": "pbz", "name": "Phantom Blade Zero (Steam)", "emoji": "⚔️",
@@ -1072,13 +1161,14 @@ FEEDS = [
     {"key": "warframe", "name": "Warframe (Steam)", "emoji": "🛡️",
      "color": 0x3D85C6, "fetch": "_feed_warframe"},
     {"key": "optc", "name": "ONE PIECE Treasure Cruise", "emoji": "🏴‍☠️",
-     "color": 0xC0392B, "fetch": "_feed_optc"},
+     "color": 0xC0392B, "fetch": "_feed_optc", "versioned": True},
     {"key": "pokemon-masters", "name": "Pokemon Masters EX", "emoji": "⚡",
-     "color": 0xF1C40F, "fetch": "_feed_pokemon"},
+     "color": 0xF1C40F, "fetch": "_feed_pokemon", "versioned": True},
     {"key": "bleach-mirrors-high", "name": "BLEACH Mirrors High",
-     "emoji": "🗡️", "color": 0xE67E22, "fetch": "_feed_bleach"},
+     "emoji": "🗡️", "color": 0xE67E22, "fetch": "_feed_bleach",
+     "versioned": True},
     {"key": "ios", "name": "iOS Releases", "emoji": "🍎",
-     "color": 0xA2AAAD, "fetch": "_feed_ios"},
+     "color": 0xA2AAAD, "fetch": "_feed_ios", "versioned": True},
     {"key": "samsung-s23u", "name": "Galaxy S23 Ultra Firmware",
      "emoji": "📱", "color": 0x1428A0, "fetch": "_feed_samsung"},
     {"key": "xiaomi-pad8", "name": "Xiaomi Pad 8 HyperOS",

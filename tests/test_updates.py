@@ -199,7 +199,7 @@ class EngineTests(unittest.TestCase):
         nv = self._feed("nvidia")
         self.assertEqual(nv, {"key": "nvidia", "name": "NVIDIA GeForce Drivers",
                               "emoji": "🟢", "color": 0x76B900,
-                              "fetch": "_feed_nvidia"})
+                              "fetch": "_feed_nvidia", "versioned": True})
         gta = self._feed("gta6")
         self.assertEqual(gta["name"], "GTA VI (PS5)")
         self.assertNotIn("channel", gta)  # stays on #game-updates

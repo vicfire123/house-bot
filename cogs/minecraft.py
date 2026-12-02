@@ -37,7 +37,7 @@ async def fetch_status(address: str):
 class Minecraft(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        from bot import MC_ADDRESS  # local import: cogs load after core
+        from core import MC_ADDRESS  # never from bot (see core.py)
         self.address = MC_ADDRESS
         self.presence_loop.start()
 

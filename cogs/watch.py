@@ -53,7 +53,7 @@ class Check:
 class Watch(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        from bot import (
+        from core import (  # never from bot (see core.py)
             MC_ADDRESS,
             WATCH_BACKUP_DIR,
             WATCH_RESTORE_RESULTS,
@@ -197,6 +197,10 @@ class Watch(commands.Cog):
                      len(lines), self._restore_seen)
             self._restore_seen = len(lines)
             self._save_restore_seen()
+            return
+        if len(lines) == self._restore_seen:
+            # Nothing new: no write. This used to rewrite
+            # restore-seen.json every 2 minutes (~720 writes a day).
             return
         for line in lines[self._restore_seen :]:
             parsed = self._parse_restore_line(line)
