@@ -24,11 +24,18 @@ soundboard live: the bot layer added nothing.)
 Config lives in .env (see .env.example). The token never goes in code.
 """
 
-import os
 import logging
+import sys
 
 import discord
 from discord.ext import commands
+
+import core
+
+# Belt and braces: if anything ever does `import bot` again, hand it
+# THIS module instead of letting Python load a second copy.
+if __name__ == "__main__":
+    sys.modules.setdefault("bot", sys.modules[__name__])
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,37 +43,16 @@ logging.basicConfig(
 )
 log = logging.getLogger("housebot")
 
-TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
-PREFIX = os.environ.get("COMMAND_PREFIX", "!").strip() or "!"
-
-
-def _id_set(raw: str) -> set[int]:
-    out = set()
-    for part in raw.replace(",", " ").split():
-        try:
-            out.add(int(part))
-        except ValueError:
-            pass
-    return out
-
-
-# Only these Discord user IDs may use the admin module. Everyone else is
-# ignored silently. Set in .env: ADMIN_USER_IDS=123,456
-ADMIN_USER_IDS = _id_set(os.environ.get("ADMIN_USER_IDS", ""))
-# Optional channel for the audit log (every proposal + outcome lands here).
-AUDIT_CHANNEL_ID_RAW = os.environ.get("AUDIT_CHANNEL_ID", "").strip()
-AUDIT_CHANNEL_ID = int(AUDIT_CHANNEL_ID_RAW) if AUDIT_CHANNEL_ID_RAW.isdigit() else None
-# Minecraft server address for the status module.
-MC_ADDRESS = os.environ.get("MC_ADDRESS", "localhost:25565").strip()
-# Watch module: optional "Name=URL,Name=URL" HTTP check overrides.
-# Default checks are built from the MC_ADDRESS host (dashboard, Jellyfin).
-WATCH_URLS_RAW = os.environ.get("WATCH_URLS", "").strip()
-# Minecraft backups folder INSIDE the container (docker-compose mounts
-# the host folder read-only). Missing folder = freshness check skips.
-WATCH_BACKUP_DIR = os.environ.get("WATCH_BACKUP_DIR", "/backups").strip()
-# Restore-test results log INSIDE the container (docker-compose mounts
-# the host file read-only). The watch module announces each new result.
-WATCH_RESTORE_RESULTS = os.environ.get("WATCH_RESTORE_RESULTS", "/restore-results.log").strip()
+# Config + the audit helper live in core.py (2026-12-02). Cogs import
+# them from core, NEVER from bot: this file runs as __main__, and a
+# `from bot import ...` in a cog loads a second, never-logged-in copy
+# of it - that silently killed every audit alert until Dec 2.
+from core import (  # noqa: E402
+    ADMIN_USER_IDS,
+    AUDIT_CHANNEL_ID,
+    PREFIX,
+    TOKEN,
+)
 
 intents = discord.Intents.default()
 intents.message_content = True  # privileged - enable in Dev Portal
@@ -74,30 +60,9 @@ intents.members = True          # privileged - enable in Dev Portal
 intents.voice_states = True
 
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
-
-
-async def audit(guild: discord.Guild | None, text: str) -> None:
-    """Write one line to the audit channel (if configured) and the log.
-
-    Alerts must never vanish silently: a missing channel id or a
-    failed send is a warning in the log, so a dead audit channel is
-    visible instead of swallowing the alarm it was meant to carry."""
-    log.info("AUDIT: %s", text)
-    if AUDIT_CHANNEL_ID is None:
-        log.warning("AUDIT channel not configured - alert only in log")
-        return
-    channel = bot.get_channel(AUDIT_CHANNEL_ID)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(AUDIT_CHANNEL_ID)
-        except Exception:
-            log.warning("AUDIT channel %s unreachable - alert only in log",
-                        AUDIT_CHANNEL_ID)
-            return
-    try:
-        await channel.send(text[:1900])
-    except Exception:
-        log.warning("AUDIT send failed - alert only in log", exc_info=True)
+# Hand core the LIVE bot before any cog loads, so core.audit() posts
+# through the instance that actually logs in.
+core.bind(bot)
 
 
 @bot.event

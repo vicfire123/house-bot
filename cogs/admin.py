@@ -206,7 +206,7 @@ class ConfirmView(discord.ui.View):
 class Admin(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        from bot import ADMIN_USER_IDS, AUDIT_CHANNEL_ID, audit  # cogs load after core
+        from core import ADMIN_USER_IDS, AUDIT_CHANNEL_ID, audit  # never from bot (see core.py)
         self.admin_ids = ADMIN_USER_IDS
         self.audit_channel_id = AUDIT_CHANNEL_ID
         self.audit = audit

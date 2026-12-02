@@ -406,7 +406,7 @@ class ChoiceView(discord.ui.View):
 class Media(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        from bot import ADMIN_USER_IDS, PREFIX, audit  # cogs load after core
+        from core import ADMIN_USER_IDS, PREFIX, audit  # never from bot (see core.py)
         self.admin_ids = ADMIN_USER_IDS
         self.prefix = PREFIX
         self.audit = audit
