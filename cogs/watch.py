@@ -1,11 +1,8 @@
 """Watch module: potofgreed service health, alerted into Discord.
 
 Checks every 2 minutes:
-  - Minecraft (reuses the minecraft module's status call)
   - HTTP services: dashboard and Jellyfin by default
     (override with WATCH_URLS in .env as Name=URL pairs)
-  - Minecraft backup freshness: newest file in the mounted backups
-    folder must be under 26 hours old (skips itself if not mounted)
   - Restore-test results: every new line in the mounted restore-test
     results log gets announced - a FAIL posts loud, on purpose
 
@@ -16,12 +13,11 @@ the audit/log channel. !status runs every check live, for anyone.
 
 Hardening (2026-11-16, blind-pass fixes): the loop body is guarded
 so one bad probe can never kill the loop permanently (discord.py
-stops a tasks.loop on an unhandled exception); the backup probe
-tolerates files rotating mid-scan; the restore-test seen-count
-persists on the bot-data volume so results landing during a restart
-are announced; and every loop pings the Uptime Kuma push monitor
-(if KUMA_PUSH_URL is set in .env) so the bot has an alarm outside
-itself.
+stops a tasks.loop on an unhandled exception); the restore-test
+seen-count persists on the bot-data volume so results landing during
+a restart are announced; and every loop pings the Uptime Kuma push
+monitor (if KUMA_PUSH_URL is set in .env) so the bot has an alarm
+outside itself.
 """
 
 import json
@@ -32,13 +28,10 @@ import time
 import aiohttp
 from discord.ext import commands, tasks
 
-from cogs.minecraft import fetch_status
-
 log = logging.getLogger("housebot.watch")
 
 CHECK_EVERY_SECONDS = 120
 FAILURES_BEFORE_ALERT = 2
-BACKUP_MAX_AGE_HOURS = 26
 
 
 class Check:
@@ -54,16 +47,13 @@ class Watch(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         from core import (  # never from bot (see core.py)
-            MC_ADDRESS,
-            WATCH_BACKUP_DIR,
+            WATCH_HOST,
             WATCH_RESTORE_RESULTS,
             WATCH_URLS_RAW,
             audit,
         )
 
         self._audit = audit
-        self.mc_address = MC_ADDRESS
-        self.backup_dir = WATCH_BACKUP_DIR
         self.restore_results = WATCH_RESTORE_RESULTS
         # Uptime Kuma push-monitor URL (optional, from .env). Empty =
         # no heartbeat; the bot still works, it just has no alarm
@@ -77,7 +67,7 @@ class Watch(commands.Cog):
             else os.path.join(os.getcwd(), "restore-seen.json"))
         self._restore_seen = self._load_restore_seen()
 
-        host = MC_ADDRESS.rsplit(":", 1)[0] if ":" in MC_ADDRESS else MC_ADDRESS
+        host = WATCH_HOST
         if WATCH_URLS_RAW:
             self.http_checks = []
             for item in WATCH_URLS_RAW.split(","):
@@ -90,27 +80,14 @@ class Watch(commands.Cog):
                 ("Jellyfin", f"http://{host}:8096/health"),
             ]
 
-        self.mc = Check("Minecraft")
         self.http = {name: Check(name) for name, _ in self.http_checks}
-        self.backup = Check("MC backups")
         self.watch_loop.start()
-        log.info(
-            "Watch checks: Minecraft, %s, backups at %s",
-            ", ".join(self.http),
-            self.backup_dir,
-        )
+        log.info("Watch checks: %s", ", ".join(self.http))
 
     def cog_unload(self):
         self.watch_loop.cancel()
 
     # ---------------- probes: each returns (ok, detail); ok=None = skip --------
-
-    async def _probe_mc(self):
-        try:
-            _, online, maximum, _, _ = await fetch_status(self.mc_address)
-            return True, f"{online}/{maximum} players"
-        except Exception as exc:
-            return False, f"unreachable ({type(exc).__name__})"
 
     async def _probe_http(self, session, url):
         try:
@@ -120,29 +97,6 @@ class Watch(commands.Cog):
                 return False, f"HTTP {resp.status}"
         except Exception as exc:
             return False, f"unreachable ({type(exc).__name__})"
-
-    def _probe_backup(self):
-        try:
-            names = os.listdir(self.backup_dir)
-        except Exception:
-            return None, "backups folder not mounted - check skipped"
-        if not names:
-            return False, "backup folder is EMPTY"
-        newest = None
-        for name in names:
-            try:
-                mtime = os.path.getmtime(
-                    os.path.join(self.backup_dir, name))
-            except OSError:
-                continue  # file rotated or deleted mid-scan - skip it
-            if newest is None or mtime > newest:
-                newest = mtime
-        if newest is None:
-            return None, "backup scan raced a rotation - check skipped"
-        age_h = (time.time() - newest) / 3600
-        if age_h <= BACKUP_MAX_AGE_HOURS:
-            return True, f"newest backup is {age_h:.1f}h old"
-        return False, f"newest backup is {age_h:.1f}h old (limit {BACKUP_MAX_AGE_HOURS}h)"
 
     def _load_restore_seen(self):
         try:
@@ -275,12 +229,10 @@ class Watch(commands.Cog):
         await self._heartbeat()
 
     async def _watch_once(self):
-        await self._apply(self.mc, await self._probe_mc())
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for name, url in self.http_checks:
                 await self._apply(self.http[name], await self._probe_http(session, url))
-        await self._apply(self.backup, self._probe_backup())
         await self._announce_restore_results()
 
     async def _heartbeat(self):
@@ -308,14 +260,11 @@ class Watch(commands.Cog):
     @commands.command(name="status")
     async def status(self, ctx: commands.Context):
         """!status - live health of everything the watch module covers."""
-        rows = [("Minecraft", *await self._probe_mc())]
+        rows = []
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for name, url in self.http_checks:
                 rows.append((name, *await self._probe_http(session, url)))
-        ok, detail = self._probe_backup()
-        if ok is not None:
-            rows.append(("MC backups", ok, detail))
         rt = self._last_restore_result()
         if rt is not None:
             rows.append(("Restore test", *rt))

@@ -91,8 +91,7 @@ class ProductionStartTest(unittest.TestCase):
                    UPDATES_DATA_FILE=os.path.join(data, "updates-state.json"),
                    RESTORE_SEEN_FILE=os.path.join(data, "restore-seen.json"),
                    STARBOARD_DATA_FILE=os.path.join(data, "starboard.json"),
-                   WATCH_RESTORE_RESULTS=os.path.join(data, "none.log"),
-                   WATCH_BACKUP_DIR=os.path.join(data, "no-backups"))
+                   WATCH_RESTORE_RESULTS=os.path.join(data, "none.log"))
         proc = subprocess.run([sys.executable, "bot.py"], cwd=ROOT, env=env,
                               capture_output=True, text=True, timeout=60)
         cls.stderr = proc.stderr
@@ -109,7 +108,7 @@ class ProductionStartTest(unittest.TestCase):
                              "bot.py never reached Bot.start:\n" + self.stderr[-3000:])
 
     def test_every_cog_loaded(self):
-        for cog in ("Admin", "Media", "Minecraft", "Updates", "Watch"):
+        for cog in ("Admin", "Media", "Updates", "Watch"):
             self.assertIn(cog, self.result["cogs"])
 
     def test_core_is_bound_to_the_live_bot(self):
