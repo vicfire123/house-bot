@@ -7,7 +7,6 @@ Modules:
                with a hard rule: destructive actions NEVER fire without
                the requester tapping Confirm first (approval-card model).
                Only whitelisted user IDs can use it at all.
-  - minecraft: !mc status from the potofgreed Paper server + presence.
   - watch:     potofgreed service health checks every 2 minutes -
                DOWN / back-up alerts in the log channel, plus !status.
   - starboard: 1 ⭐ on any human message reposts it to #starboard.
@@ -100,8 +99,7 @@ async def help_cmd(ctx: commands.Context):
         f"`{PREFIX}panel` re-drop the music player panel at the bottom of the channel\n"
         f"`{PREFIX}updates` last known patch / version for every tracked game, NVIDIA drivers, device and iOS, plus free game drops from Epic, Steam and GOG (posts land in #game-updates)\n"
         "Star a message with ⭐ and it lands in #starboard\n"
-        f"`{PREFIX}mc` Minecraft server status\n"
-        f"`{PREFIX}status` potofgreed service health (dashboard, Jellyfin, backups)\n"
+        f"`{PREFIX}status` potofgreed service health (dashboard, Jellyfin)\n"
         "Admins: mention me + plain English, e.g. `@HouseBot kick Marcus`, "
         "`@HouseBot create a private channel called planning for me and @Marcus` - "
         "anything destructive asks you to confirm first.\n"
@@ -115,7 +113,7 @@ async def _load() -> None:
     # unless-stopped crash-looped the whole bot with nothing outside
     # reporting it. Load each cog on its own so the rest still come
     # up; the failure is loud in the log instead of fatal.
-    for ext in ("cogs.music", "cogs.admin", "cogs.minecraft", "cogs.watch",
+    for ext in ("cogs.music", "cogs.admin", "cogs.watch",
                 "cogs.starboard", "cogs.updates", "cogs.media"):
         try:
             await bot.load_extension(ext)

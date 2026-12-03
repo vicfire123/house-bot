@@ -42,14 +42,11 @@ ADMIN_USER_IDS = _id_set(os.environ.get("ADMIN_USER_IDS", ""))
 # Optional channel for the audit log (every proposal + outcome lands here).
 AUDIT_CHANNEL_ID_RAW = os.environ.get("AUDIT_CHANNEL_ID", "").strip()
 AUDIT_CHANNEL_ID = int(AUDIT_CHANNEL_ID_RAW) if AUDIT_CHANNEL_ID_RAW.isdigit() else None
-# Minecraft server address for the status module.
-MC_ADDRESS = os.environ.get("MC_ADDRESS", "localhost:25565").strip()
+# Host used to build default watch HTTP checks (dashboard, Jellyfin) when WATCH_URLS is unset.
+WATCH_HOST = os.environ.get("WATCH_HOST", "localhost").strip() or "localhost"
 # Watch module: optional "Name=URL,Name=URL" HTTP check overrides.
-# Default checks are built from the MC_ADDRESS host (dashboard, Jellyfin).
+# Default checks are built from WATCH_HOST (dashboard, Jellyfin).
 WATCH_URLS_RAW = os.environ.get("WATCH_URLS", "").strip()
-# Minecraft backups folder INSIDE the container (docker-compose mounts
-# the host folder read-only). Missing folder = freshness check skips.
-WATCH_BACKUP_DIR = os.environ.get("WATCH_BACKUP_DIR", "/backups").strip()
 # Restore-test results log INSIDE the container (docker-compose mounts
 # the host file read-only). The watch module announces each new result.
 WATCH_RESTORE_RESULTS = os.environ.get("WATCH_RESTORE_RESULTS", "/restore-results.log").strip()

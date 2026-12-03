@@ -1,7 +1,7 @@
 # House Bot - setup
 
 One private bot for the friend server: music, prompt-it admin (with an
-approval gate), and Minecraft status. Runs in Docker on potofgreed.
+approval gate), and service health monitoring. Runs in Docker on potofgreed.
 
 ## Part 1 - Discord Developer Portal (Victor, ~5 minutes)
 
@@ -71,8 +71,6 @@ can override): the server owner, the bot itself, another whitelisted
 admin (unless the owner asks). Every proposal and outcome is logged to
 the audit channel.
 
-Minecraft (anyone): `!mc` - up/down, player count, who's online.
-
 Channels (whitelisted admins, same Confirm card as everything else):
 - `@HouseBot create a text channel called clips`
 - `@HouseBot create a voice channel called Movie Night`
@@ -111,13 +109,13 @@ is the fix. Check the startup log line "discord.py version:" to prove
 what's running.
 
 Watch (anyone):
-- `!status` - live health of the Minecraft server, dashboard, Jellyfin,
-  and Minecraft backup freshness
+- `!status` - live health of the dashboard, Jellyfin, and restore-test
+  status
 - Automatic alerts in the audit/log channel: a service has to fail two
   checks in a row (checks run every 2 minutes) before a DOWN alert posts,
   and one BACK UP message posts when it recovers. Silent while healthy.
-- HTTP checks are configurable in .env via WATCH_URLS (Name=URL pairs).
-  Backup freshness needs the read-only backups mount in docker-compose.yml.
+- HTTP checks are configurable in .env via WATCH_URLS (Name=URL pairs),
+  or WATCH_HOST for the default Dashboard / Jellyfin checks.
 
 Media requests (whitelisted admins only, silent to everyone else):
 - `!request Stranger Things` - whole show: all seasons monitored + searched
