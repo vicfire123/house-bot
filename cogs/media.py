@@ -434,6 +434,16 @@ class Media(commands.Cog):
     @commands.command(name="request")
     async def request(self, ctx: commands.Context, *, query: str = ""):
         """!request <title> [season N | SxxEyy] - Sonarr / Radarr request."""
+        await self.handle_request(ctx, query)
+
+    async def handle_request(self, ctx: commands.Context, query: str, *,
+                             confirm_all: bool = False,
+                             kind: Optional[str] = None) -> None:
+        """The !request flow. Plain-English requests (cogs/assistant.py,
+        2026-12-07) pass confirm_all=True: the title was pulled out of a
+        sentence, so even a single exact match is shown as a button to
+        tap - never added on a guess. kind ("tv" / "movie") narrows the
+        lookup when the sentence said "show" or "movie"."""
         if ctx.guild is None or ctx.author.id not in self.admin_ids:
             return  # not whitelisted: total silence, same as the admin module
         req = parse_request(query)
@@ -442,10 +452,11 @@ class Media(commands.Cog):
                             "`season 2` or `S03E04` for part of a show.")
             return
 
-        tv_only = req.season is not None
+        tv_only = req.season is not None or kind == "tv"
         try:
             async with ctx.typing():
-                sonarr = self._service("Sonarr")
+                sonarr = None if kind == "movie" and req.season is None \
+                    else self._service("Sonarr")
                 radarr = None if tv_only else self._service("Radarr")
                 if sonarr is None and radarr is None:
                     await ctx.reply("No Sonarr/Radarr API key configured - set "
@@ -473,17 +484,29 @@ class Media(commands.Cog):
             return result
 
         if not choices:
-            await ctx.reply(f"Couldn't find anything called **{req.title}**"
-                            f"{' as a TV show' if tv_only else ''}.")
+            what = " as a TV show" if tv_only else " as a movie" if kind == "movie" else ""
+            await ctx.reply(f"Couldn't find anything called **{req.title}**{what}."
+                            + (" What's the exact title?" if confirm_all else ""))
             return
-        # Go straight ahead only on a single, exact title match.
+        # Go straight ahead only on a single, exact title match - and
+        # never for a plain-English request (confirm_all).
         exact = [c for c in choices if is_exact(c[1], req.title)]
-        if len(exact) == 1:
+        if len(exact) == 1 and not confirm_all:
             async with ctx.typing():
                 await ctx.reply(await run(*exact[0]))
             return
-        await ctx.reply("Which one did you mean?",
-                        view=ChoiceView(ctx.author.id, exact or choices, run))
+        picks = exact or choices
+        what = req.title
+        if req.episode is not None:
+            what += f" S{req.season:02d}E{req.episode:02d}"
+        elif req.season is not None:
+            what += f" season {req.season}"
+        text = "Which one did you mean?"
+        if confirm_all:
+            text = (f"I read that as a request for **{what}**. "
+                    + ("Tap it to request it, or Cancel." if len(picks) == 1
+                       else "Which one? Tap it to request it, or Cancel."))
+        await ctx.reply(text, view=ChoiceView(ctx.author.id, picks, run))
 
 
 async def setup(bot: commands.Bot):

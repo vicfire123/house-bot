@@ -21,19 +21,30 @@ Safety model (deliberate, mirrors an approval-card workflow):
   4. Every proposal, confirmation, cancellation and outcome is written
      to the audit channel + log.
 
-Trigger: mention the bot ("@HouseBot kick Marcus") or start a message
-with "!do ". Parsing is rule-based on purpose: predictable beats clever
-when the output can ban somebody or delete a channel.
+Trigger: mention the bot ("@HouseBot kick Marcus"), start a message
+with "!do " or "vicbot", or answer one of its questions - the listener
+is cogs/assistant.py (2026-12-07), which also handles music / media /
+status in plain English. Parsing is rule-based on purpose: predictable
+beats clever when the output can ban somebody or delete a channel.
+Plain-English layer (2026-12-07, Victor's ask): typos in command words
+are corrected first (cogs/nlu.py, shown on the card as "(read kcik as
+kick)"), everyday phrasings are mapped to the parser's words, and when
+the action is clear but a detail is not (who, which channel, what
+name) the bot ASKS - buttons or a reply - instead of guessing.
 """
 
+import difflib
 import logging
 import re
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from datetime import timedelta
 from typing import Awaitable, Callable, Optional
 
 import discord
 from discord.ext import commands
+
+from cogs import nlu
 
 log = logging.getLogger("housebot.admin")
 
@@ -545,54 +556,152 @@ class Admin(commands.Cog):
                         "so Discord would block it anyway. Drag my role higher first.")
         return None
 
-    # ---------------- listener ----------------
+    # ---------------- plain English (2026-12-07) ----------------
+    # The listener moved to cogs/assistant.py, which reads every
+    # plain-English message once (typos, synonyms, music / media /
+    # admin) and hands admin requests here. The parser above is
+    # unchanged; these helpers only add what happens when it comes
+    # back empty: repair a missing "called", or ASK for the detail.
 
-    def _triggered(self, message: discord.Message) -> bool:
-        """Mention detection, belt and braces: user object, raw mention
-        strings (both formats), and the bot's managed role - Discord's
-        autocomplete can insert any of them for "@VicBot"."""
-        if message.content.startswith("!do "):
-            return True
+    def repair(self, message) -> Optional["CorrectedMessage"]:
+        """A create-channel request with the name given without
+        "called" ("make a clips channel"): the same text with "called
+        <name>" added, for the parser to read. None if unsure. The name
+        is on the Confirm card, so it is never acted on unseen."""
+        text = message.content
+        if _extract_named(text):
+            return None
+        name = nlu.guess_channel_name(text)
+        if not name:
+            return None
+        return CorrectedMessage(message, f"{text} called {name}")
+
+    def clarify(self, message) -> Optional["Question"]:
+        """The parser understood the action but not a detail: the
+        question to ask instead of acting. None = not even the action."""
+        guild = message.guild
+        text = message.content
+        found = nlu.admin_verb(text)
+        if found is None:
+            return None
+        kind, verb = found
         bot_id = self.bot.user.id
-        if any(m.id == bot_id for m in message.mentions):
-            return True
-        if f"<@{bot_id}>" in message.content or f"<@!{bot_id}>" in message.content:
-            return True
-        for role in message.role_mentions:
-            tags = getattr(role, "tags", None)
-            if tags is not None and getattr(tags, "bot_id", None) == bot_id:
-                return True
-        return False
+        if kind == "unsupported":
+            return Question(f"I can't {nlu.UNSUPPORTED[verb]} yet - nothing was done.")
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if message.author.bot or message.guild is None:
-            return
-        if not self.admin_ids:
-            return  # admin module disabled until the whitelist is set
-        if message.author.id not in self.admin_ids:
-            return  # not whitelisted: total silence
+        if kind == "create":
+            what = "category" if "categor" in text.lower() else "channel"
+            return Question(
+                f"What should I call the new {what}? Reply with the name.",
+                on_reply=lambda ans_msg, ans: CorrectedMessage(
+                    message, f"{text} called {ans}"))
 
-        if not self._triggered(message):
-            return
+        if verb == "purge":
+            return Question(
+                "How many messages should I delete here? Reply with a number.",
+                on_reply=lambda ans_msg, ans: CorrectedMessage(
+                    message, f"purge the last {ans} messages"))
 
-        action = self.parse(message)
-        if action is None:
-            await message.reply(
-                "Didn't catch that. I understand things like:\n"
-                "- `kick Marcus` / `ban Marcus`\n"
-                "- `timeout Marcus for 10 minutes` / `lift the timeout on Marcus`\n"
-                "- `disconnect Marcus` / `move Marcus to Lounge`\n"
-                "- `give admin rights to Marcus` / `remove the Mod role from Marcus`\n"
-                "- `purge the last 20 messages`\n"
-                "- `create a text channel called clips` / `create a voice channel called Movie Night`\n"
-                "- `create a private channel called planning for me and @Marcus`\n"
-                "- `make #general read-only` / `lock #memes` / `unlock #memes`\n"
-                "- `give Marcus access to #planning` / `remove Marcus from #planning`\n"
-                "- `rename #clips to highlights` / `delete #old-channel`\n"
-                "Tip: @-mention the person, #-mention the channel - matching is the fiddly part.")
-            return
+        low = text.lower()
+        mentions = [m for m in message.mentions if m.id != bot_id]
+        if kind == "channel" or (verb in ("give", "remove") and "access" in low):
+            ch = _find_channel(guild, message)
+            if ch is None:
+                verb_text = nlu.CHANNEL_VERBS.get(verb, "use")
+                if "access" in low:
+                    verb_text = "change access to"
+                picks = _close_channels(guild, text)
+                return Question(
+                    f"Which channel should I {verb_text}? "
+                    + ("Did you mean one of these? Or reply with a #channel."
+                       if picks else "Reply with a #channel."),
+                    options=[(f"#{c.name}", CorrectedMessage(message, text, channel_mentions=[c]))
+                             for c in picks],
+                    on_reply=lambda ans_msg, ans: CorrectedMessage(
+                        message, f"{text} {ans}",
+                        channel_mentions=list(ans_msg.channel_mentions) or None))
+            if verb == "rename":
+                return Question(f"Rename #{ch.name} to what? Reply with the new name.",
+                                on_reply=lambda ans_msg, ans: CorrectedMessage(
+                                    message, f"{text} to {ans}"))
+            if verb == "topic":
+                return Question(f"What should #{ch.name}'s topic be? Reply with it.",
+                                on_reply=lambda ans_msg, ans: CorrectedMessage(
+                                    message, f"{text} to {ans}"))
+            if "access" not in low:
+                return None
+            # access to a known channel, but for whom - fall through
 
+        member = _find_member(guild, text, mentions)
+        verb_text = nlu.MEMBER_VERBS.get(verb, {"give": "give that to",
+                                                "remove": "take that from"}.get(verb, verb))
+        if member is None:
+            picks = _close_members(guild, text, bot_id)
+            return Question(
+                f"Who should I {verb_text}? "
+                + ("Did you mean one of these? Or reply with an @-mention."
+                   if picks else "Reply with an @-mention."),
+                options=[(m.display_name, CorrectedMessage(message, text, mentions=[m]))
+                         for m in picks],
+                on_reply=lambda ans_msg, ans: CorrectedMessage(
+                    message, f"{text} {ans}",
+                    mentions=[m for m in ans_msg.mentions if m.id != bot_id] or None))
+
+        if verb == "move" and _find_voice_channel(guild, text) is None:
+            voices = list(guild.voice_channels)[:5]
+            return Question(
+                f"Move {member.display_name} to which voice channel?",
+                options=[(vc.name, CorrectedMessage(message, f"{text} to {vc.name}"))
+                         for vc in voices],
+                on_reply=lambda ans_msg, ans: CorrectedMessage(message, f"{text} to {ans}"))
+
+        if verb in ("give", "remove", "promote", "demote") and "access" not in low \
+                and _find_role(guild, text) is None:
+            roles = _close_roles(guild, text, self.bot.user.id)
+            word = "give" if verb in ("give", "promote") else "take from"
+            return Question(
+                f"Which role should I {word} {member.display_name}?",
+                options=[(r.name, CorrectedMessage(message, f"{text} role {r.name}"))
+                         for r in roles],
+                on_reply=lambda ans_msg, ans: CorrectedMessage(message, f"{text} role {ans}"))
+        return None
+
+    def understood(self, message, reading) -> str:
+        """The reply when nothing could be acted on or asked about: say
+        what WAS understood, then ask what was meant (2026-12-07 - the
+        old reply was a generic "Didn't catch that")."""
+        guild = message.guild
+        text = message.content
+        bits = []
+        member = _find_member(guild, text,
+                              [m for m in message.mentions if m.id != self.bot.user.id])
+        if member is not None:
+            bits.append(f"person **{member.display_name}**")
+        ch = _find_channel(guild, message)
+        if ch is not None:
+            bits.append(f"channel **#{ch.name}**")
+        role = _find_role(guild, text)
+        if role is not None:
+            bits.append(f"role **{role.name}**")
+        words = nlu.understood_bits(reading)
+        if words:
+            bits.append("the words " + ", ".join(f"`{w}`" for w in words))
+        head = ("I'm not sure what you want me to do. What I picked up: "
+                + "; ".join(bits) + "." if bits else
+                "I'm not sure what you want me to do - I didn't pick up a "
+                "person, channel, song or show in that.")
+        note = reading.fixes_note()
+        return (head + (f" {note}" if note else "") + "\nWhat should I do? For example:\n"
+                "- `kick Marcus` / `ban Marcus` / `timeout Marcus for 10 minutes`\n"
+                "- `make a private channel called planning for me and @Marcus`\n"
+                "- `lock #memes` / `rename #clips to highlights` / `give Marcus access to #planning`\n"
+                "- `play <song>` / `skip` / `stop` / `what's playing`\n"
+                "- `get me <show or movie>` / `status` / `any updates`")
+
+    async def propose(self, message, action: Action, note: str = "") -> None:
+        """Guard, audit, and post the Confirm card - unchanged flow:
+        nothing runs until the requester presses Confirm. `note` is the
+        typo line, e.g. "(read kcik as kick)", shown on the card."""
         refusal = self.guard(message, action)
         if refusal:
             await message.reply(refusal)
@@ -604,12 +713,87 @@ class Admin(commands.Cog):
             await self.audit(message.guild, f"[{message.author}] {line}")
 
         await self.audit(message.guild,
-                         f"PROPOSED by {message.author}: {action.description}")
+                         f"PROPOSED by {message.author}: {action.description}"
+                         + (f" {note}" if note else ""))
         view = ConfirmView(message.author.id, action, outcome)
         await message.reply(
             f"Here's what I understood:\n**{action.description}**\n"
-            "Nothing happens unless you confirm.",
+            + (f"{note}\n" if note else "")
+            + "Nothing happens unless you confirm.",
             view=view)
+
+
+# ---------------- plain-English helpers ----------------
+
+class CorrectedMessage:
+    """A message with typo-corrected / completed text (and optionally
+    the person or channel picked from a "who?" / "which channel?"
+    button). Everything else - guild, author, reply() - is the real
+    message, so the parser and the Confirm card work unchanged."""
+
+    def __init__(self, message, content: str, mentions=None, channel_mentions=None):
+        self._message = message
+        self.content = content
+        if mentions is not None:
+            self.mentions = mentions
+        if channel_mentions is not None:
+            self.channel_mentions = channel_mentions
+
+    def __getattr__(self, name):
+        return getattr(self._message, name)
+
+
+@dataclass
+class Question:
+    """Asked INSTEAD of acting. options: [(button label, message for the
+    parser)]; on_reply(answer message, answer text) -> message for the
+    parser, when the answer comes back as a reply."""
+    text: str
+    options: list = dc_field(default_factory=list)
+    on_reply: Optional[Callable] = None
+
+
+def _words_outside_vocab(text: str) -> list:
+    return [w for w in re.findall(r"[a-z0-9][a-z0-9_.-]*", text.lower())
+            if len(w) >= 3 and w not in nlu.VOCAB and w not in nlu.NEVER_CORRECT
+            and not w.isdigit()]
+
+
+def _close(words: list, named: list, limit: int = 4) -> list:
+    """Things whose name is close to one of the words, best first."""
+    scored = []
+    for obj, names in named:
+        best = 0.0
+        for w in words:
+            for n in names:
+                if n:
+                    best = max(best, difflib.SequenceMatcher(None, w, n).ratio())
+        if best >= 0.6:
+            scored.append((best, obj))
+    scored.sort(key=lambda x: -x[0])
+    return [obj for _s, obj in scored[:limit]]
+
+
+def _close_members(guild, text: str, bot_id: int) -> list:
+    words = _words_outside_vocab(text)
+    named = [(m, {m.display_name.lower(), m.name.lower()})
+             for m in guild.members if m.id != bot_id and not m.bot]
+    return _close(words, named)
+
+
+def _close_channels(guild, text: str) -> list:
+    words = _words_outside_vocab(text)
+    named = [(c, {c.name.lower()}) for c in guild.channels
+             if isinstance(c, (discord.TextChannel, discord.VoiceChannel))]
+    return _close(words, named)
+
+
+def _close_roles(guild, text: str, bot_id: int) -> list:
+    me = guild.get_member(bot_id)
+    roles = [r for r in guild.roles if r.name != "@everyone" and not r.managed
+             and (me is None or r < me.top_role)]
+    picks = _close(_words_outside_vocab(text), [(r, {r.name.lower()}) for r in roles])
+    return picks or sorted(roles, key=lambda r: -r.position)[:5]
 
 
 async def setup(bot: commands.Bot):
