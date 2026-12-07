@@ -521,9 +521,8 @@ class Admin(commands.Cog):
         # Channel actions: the audit channel protects itself; the rest
         # is bounded by the bot's role permissions, same as members.
         if action.kind == "channel":
-            if action.channel_id is not None \
-                    and self.audit_channel_id is not None \
-                    and action.channel_id == self.audit_channel_id:
+            from core import is_ops_channel  # never from bot (see core.py)
+            if is_ops_channel(action.channel_id):
                 return ("Refused: that's the audit log channel. It doesn't get "
                         "deleted, renamed or re-permissioned - it's the paper trail.")
             return None

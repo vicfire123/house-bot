@@ -69,9 +69,32 @@ async def on_ready():
     log.info("Logged in as %s (id %s)", bot.user, bot.user.id if bot.user else "?")
     log.info("discord.py version: %s", discord.__version__)
     log.info("Admin whitelist: %s", sorted(ADMIN_USER_IDS) or "EMPTY - admin module disabled")
-    if AUDIT_CHANNEL_ID is None:
+    # Server split (2026-12-07): say where everything is aimed, so a
+    # wrong or missing server id is visible at startup, not at the
+    # first missing alert.
+    for g in bot.guilds:
+        roles = []
+        if g.id == core.OPS_GUILD_ID:
+            roles.append("ops alerts")
+        if g.id == core.UPDATES_GUILD_ID:
+            roles.append("game-updates + free-games")
+        log.info("In server: %s (id %s)%s", g.name, g.id,
+                 f" - {', '.join(roles)}" if roles else "")
+    for name, gid in (("OPS_GUILD_ID", core.OPS_GUILD_ID),
+                      ("UPDATES_GUILD_ID", core.UPDATES_GUILD_ID)):
+        if gid is None:
+            log.warning("%s is not set", name)
+        elif bot.get_guild(gid) is None:
+            log.warning("%s=%s - the bot is NOT in that server", name, gid)
+    ops = core.ops_channel(bot)
+    if ops is not None:
+        log.info("Ops alerts -> #%s (id %s) in %s (id %s)",
+                 ops.name, ops.id, ops.guild.name, ops.guild.id)
+    elif AUDIT_CHANNEL_ID is None and core.OPS_GUILD_ID is None:
         log.warning("AUDIT_CHANNEL_ID is not set - watch/tracker alerts "
                     "will only appear in the container log")
+    else:
+        log.warning("Ops alert channel not found - alerts only in the log")
 
 
 @bot.event

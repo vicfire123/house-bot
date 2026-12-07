@@ -751,10 +751,20 @@ class Updates(commands.Cog):
 
     # ---------- engine ----------
 
+    def _allowed_guilds(self) -> list:
+        """Only the friend server (UPDATES_GUILD_ID) - 2026-12-07 split:
+        the private ops server must never get game-updates or free-games
+        posts (they would double-post), nor have #game-updates created."""
+        from core import updates_guilds  # never from bot (see core.py)
+        return updates_guilds(self.bot)
+
     def _target_channel(self) -> discord.TextChannel | None:
+        allowed = self._allowed_guilds()
         if self._channel is not None:
-            return self._channel
-        for guild in self.bot.guilds:
+            if any(g.id == self._channel.guild.id for g in allowed):
+                return self._channel
+            self._channel = None
+        for guild in allowed:
             channel = discord.utils.get(guild.text_channels,
                                         name=CHANNEL_NAME)
             if channel is not None:
@@ -766,7 +776,7 @@ class Updates(commands.Cog):
         channel = self._target_channel()
         if channel is not None:
             return channel
-        for guild in self.bot.guilds:
+        for guild in self._allowed_guilds():
             try:
                 channel = await guild.create_text_channel(
                     CHANNEL_NAME, topic="Game and device update posts "
