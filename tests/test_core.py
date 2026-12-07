@@ -108,7 +108,7 @@ class ProductionStartTest(unittest.TestCase):
                              "bot.py never reached Bot.start:\n" + self.stderr[-3000:])
 
     def test_every_cog_loaded(self):
-        for cog in ("Admin", "Media", "Updates", "Watch"):
+        for cog in ("Admin", "Assistant", "Media", "Updates", "Watch"):
             self.assertIn(cog, self.result["cogs"])
 
     def test_core_is_bound_to_the_live_bot(self):

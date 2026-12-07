@@ -15,6 +15,9 @@ Modules:
                with per-feed health alerts in the audit channel.
   - media:     !request a show / season / episode (Sonarr) or a movie
                (Radarr). Whitelisted user IDs only.
+  - assistant: plain English for all of the above (2026-12-07) -
+               @-mention the bot or start with "vicbot"; it asks when
+               unsure, never guesses and acts. Rules in cogs/nlu.py.
 
 (cogs/soundboard.py still exists in the repo but is NOT loaded -
 Victor killed !sfx on 2026-10-31 after seeing the native Discord
@@ -104,7 +107,16 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         await ctx.send(f"Missing something - usage: `{PREFIX}{ctx.command.name} "
                        f"{ctx.command.signature}`" if ctx.command else "Missing an argument.")
     elif isinstance(error, commands.CommandNotFound):
-        pass  # not every !word is a command; stay quiet
+        # Not every !word is a command, so a far-off word stays quiet -
+        # but a near miss ("!paly") used to fail silently too. Suggest
+        # the command, never run it (2026-12-07: ask, don't guess).
+        from cogs.nlu import suggest_command
+        typed = (ctx.invoked_with or "").lower()
+        names = [n for c in bot.commands for n in (c.name, *c.aliases)]
+        guess = suggest_command(typed, names) if typed and typed != "do" else None
+        if guess:
+            await ctx.reply(f"Did you mean `{PREFIX}{guess}`? (Nothing was run.) "
+                            "You can also just @-mention me and say what you want.")
     elif isinstance(error, commands.CommandOnCooldown):
         pass  # per-command error handlers report their own cooldowns
     else:
@@ -123,8 +135,12 @@ async def help_cmd(ctx: commands.Context):
         f"`{PREFIX}updates` last known patch / version for every tracked game, NVIDIA drivers, device and iOS, plus free game drops from Epic, Steam and GOG (posts land in #game-updates)\n"
         "Star a message with ⭐ and it lands in #starboard\n"
         f"`{PREFIX}status` potofgreed service health (dashboard, Jellyfin)\n"
-        "Admins: mention me + plain English, e.g. `@HouseBot kick Marcus`, "
-        "`@HouseBot create a private channel called planning for me and @Marcus` - "
+        "Or just talk to me: @-mention me (or start with `vicbot`) and say it "
+        "normally - `@VicBot put on some drake`, `vicbot what's playing`, "
+        "`@VicBot is everything up?`. If I'm not sure what you mean I ask first.\n"
+        "Admins: same thing for moderation and requests, e.g. `@VicBot boot Marcus`, "
+        "`@VicBot make a private channel called planning for me and @Marcus`, "
+        "`@VicBot get me the second season of Severance` - "
         "anything destructive asks you to confirm first.\n"
         f"Admins: `{PREFIX}request <title>` gets a show or movie - add `season 2` "
         "or `S03E04` for part of a show."
@@ -137,7 +153,8 @@ async def _load() -> None:
     # reporting it. Load each cog on its own so the rest still come
     # up; the failure is loud in the log instead of fatal.
     for ext in ("cogs.music", "cogs.admin", "cogs.watch",
-                "cogs.starboard", "cogs.updates", "cogs.media"):
+                "cogs.starboard", "cogs.updates", "cogs.media",
+                "cogs.assistant"):
         try:
             await bot.load_extension(ext)
         except Exception:
